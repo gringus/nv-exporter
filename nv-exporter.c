@@ -135,15 +135,43 @@ typedef struct {
 
 #define NVML_SUCCESS 0
 #define NVML_TEMPERATURE_GPU 0
+#define NVML_TEMPERATURE_THRESHOLD_SHUTDOWN 0
+#define NVML_TEMPERATURE_THRESHOLD_SLOWDOWN 1
+#define NVML_TEMPERATURE_THRESHOLD_GPU_MAX  3
 #define NVML_CLOCK_GRAPHICS 0
 #define NVML_CLOCK_SM 1
 #define NVML_CLOCK_MEM 2
 #define NVML_CLOCK_VIDEO 3
+#define NVML_ENCODER_QUERY_H264 0
+#define NVML_ENCODER_QUERY_HEVC 1
+#define NVML_ENCODER_QUERY_AV1  2
+
+/* Temperature-threshold types and encoder codecs: id and label tables stay in
+ * the same order, counts derive from the tables (see VIOL_FIELDS pattern).
+ * Threshold GPU_MAX=3: MEM_MAX(2) sits between them and is skipped (no usable
+ * value on GB10). Codec ids are the NVML_ENCODER_QUERY_* enum values. */
+static const int thr_type_ids[] = { NVML_TEMPERATURE_THRESHOLD_SHUTDOWN,
+                                    NVML_TEMPERATURE_THRESHOLD_SLOWDOWN,
+                                    NVML_TEMPERATURE_THRESHOLD_GPU_MAX };
+static const char *const thr_type_names[] = { "shutdown", "slowdown", "gpu_max" };
+#define THR_TYPES ((int)(sizeof thr_type_ids / sizeof *thr_type_ids))
+static const int enc_codec_ids[] = { NVML_ENCODER_QUERY_H264,
+                                     NVML_ENCODER_QUERY_HEVC,
+                                     NVML_ENCODER_QUERY_AV1 };
+static const char *const enc_codec_names[] = { "h264", "hevc", "av1" };
+#define ENC_CODECS ((int)(sizeof enc_codec_ids / sizeof *enc_codec_ids))
 
 /* Hard cap on compute processes per GPU (raw and after name-aggregation);
  * beyond it the metric goes absent for that scrape (a GB10 realistically
  * runs tens of compute processes) */
 #define MAX_GPU_PROCS 128
+
+/* nvmlDeviceGetFBCStats output (unversioned) */
+typedef struct {
+    unsigned int sessionCount;
+    unsigned int averageFPS;
+    unsigned int averageLatency;
+} nvmlFBCStats_t;
 
 /* NVML function pointers */
 static nvmlReturn_t (*pNvmlInit)(void);
@@ -160,6 +188,10 @@ static nvmlReturn_t (*pNvmlDeviceGetClockInfo)(nvmlDevice_t, int, unsigned int *
 static nvmlReturn_t (*pNvmlDeviceGetFanSpeed)(nvmlDevice_t, unsigned int *);
 static nvmlReturn_t (*pNvmlDeviceGetEncoderUtilization)(nvmlDevice_t, unsigned int *, unsigned int *);
 static nvmlReturn_t (*pNvmlDeviceGetDecoderUtilization)(nvmlDevice_t, unsigned int *, unsigned int *);
+static nvmlReturn_t (*pNvmlDeviceGetTemperatureThreshold)(nvmlDevice_t, int, unsigned int *);
+static nvmlReturn_t (*pNvmlDeviceGetEncoderStats)(nvmlDevice_t, unsigned int *, unsigned int *, unsigned int *);
+static nvmlReturn_t (*pNvmlDeviceGetEncoderCapacity)(nvmlDevice_t, int, unsigned int *);
+static nvmlReturn_t (*pNvmlDeviceGetFBCStats)(nvmlDevice_t, nvmlFBCStats_t *);
 static nvmlReturn_t (*pNvmlDeviceGetPerformanceState)(nvmlDevice_t, int *);
 static nvmlReturn_t (*pNvmlDeviceGetCurrentClocksEventReasons)(nvmlDevice_t, unsigned long long *);
 static nvmlReturn_t (*pNvmlDeviceGetTotalEnergyConsumption)(nvmlDevice_t, unsigned long long *);
@@ -252,6 +284,10 @@ static int load_nvml(void) {
     LOAD(pNvmlDeviceGetFanSpeed,                  "nvmlDeviceGetFanSpeed");
     LOAD(pNvmlDeviceGetEncoderUtilization,        "nvmlDeviceGetEncoderUtilization");
     LOAD(pNvmlDeviceGetDecoderUtilization,        "nvmlDeviceGetDecoderUtilization");
+    LOAD(pNvmlDeviceGetTemperatureThreshold,      "nvmlDeviceGetTemperatureThreshold");
+    LOAD(pNvmlDeviceGetEncoderStats,              "nvmlDeviceGetEncoderStats");
+    LOAD(pNvmlDeviceGetEncoderCapacity,           "nvmlDeviceGetEncoderCapacity");
+    LOAD(pNvmlDeviceGetFBCStats,                  "nvmlDeviceGetFBCStats");
     LOAD(pNvmlDeviceGetPerformanceState,          "nvmlDeviceGetPerformanceState");
     /* Event reasons replaced the *ThrottleReasons* family (same bit values);
      * the *Curr* spellings only exist on pre-GH200-era drivers */
@@ -891,6 +927,14 @@ typedef struct {
     int      has_fan;
     unsigned int enc, dec;
     int      has_enc, has_dec;
+    unsigned int enc_fps, enc_lat_us;
+    int      has_enc_stats;
+    unsigned int enc_cap[ENC_CODECS];
+    int      has_enc_cap[ENC_CODECS];
+    unsigned int fbc_sessions, fbc_fps, fbc_lat_us;
+    int      has_fbc;
+    unsigned int thr[THR_TYPES];
+    int      has_thr[THR_TYPES];
     unsigned int pstate;
     int      has_pstate;
     unsigned long long throttle;   /* raw clocks-event-reasons bitmask */
@@ -965,6 +1009,12 @@ typedef struct {
     char name[96];
     char uuid[96];
     char vbios[80];
+    /* Values that cannot change at runtime: temperature thresholds and
+     * per-codec encoder capacity */
+    unsigned int thr[THR_TYPES];
+    int has_thr[THR_TYPES];
+    unsigned int enc_cap[ENC_CODECS];
+    int has_enc_cap[ENC_CODECS];
 } GpuStatic;
 static GpuStatic *gpu_static = NULL;
 
@@ -1228,6 +1278,10 @@ static int format_metrics(char *buf, int buflen) {
             memcpy(g->name, gpu_static[d].name, sizeof(g->name));
             memcpy(g->uuid, gpu_static[d].uuid, sizeof(g->uuid));
             memcpy(g->vbios, gpu_static[d].vbios, sizeof(g->vbios));
+            memcpy(g->thr, gpu_static[d].thr, sizeof(g->thr));
+            memcpy(g->has_thr, gpu_static[d].has_thr, sizeof(g->has_thr));
+            memcpy(g->enc_cap, gpu_static[d].enc_cap, sizeof(g->enc_cap));
+            memcpy(g->has_enc_cap, gpu_static[d].has_enc_cap, sizeof(g->has_enc_cap));
             nvmlDevice_t dev = gpu_static[d].dev;
 
             if (tegra_gpu_available) {
@@ -1398,6 +1452,17 @@ static int format_metrics(char *buf, int buflen) {
                           pNvmlDeviceGetEncoderUtilization(dev, &g->enc, &period) == NVML_SUCCESS);
             g->has_dec = (pNvmlDeviceGetDecoderUtilization &&
                           pNvmlDeviceGetDecoderUtilization(dev, &g->dec, &period) == NVML_SUCCESS);
+            g->has_enc_stats = (pNvmlDeviceGetEncoderStats &&
+                                pNvmlDeviceGetEncoderStats(dev, &period, &g->enc_fps,
+                                                           &g->enc_lat_us) == NVML_SUCCESS);
+            nvmlFBCStats_t fbc = {0};
+            g->has_fbc = (pNvmlDeviceGetFBCStats &&
+                          pNvmlDeviceGetFBCStats(dev, &fbc) == NVML_SUCCESS);
+            if (g->has_fbc) {
+                g->fbc_sessions = fbc.sessionCount;
+                g->fbc_fps = fbc.averageFPS;
+                g->fbc_lat_us = fbc.averageLatency;
+            }
             n_gpus++;
         }
     }
@@ -1522,6 +1587,54 @@ static int format_metrics(char *buf, int buflen) {
         for (int d = 0; d < n_gpus; d++)
             if (gpus[d].has_dec)
                 PM("nv_gpu_decoder_utilization_percent{gpu=\"%d\"} %u\n", d, gpus[d].dec);
+
+        /* Temperature thresholds — fetched once at startup (never change) */
+        PM("# HELP nv_gpu_temperature_threshold_celsius GPU temperature thresholds\n"
+           "# TYPE nv_gpu_temperature_threshold_celsius gauge\n");
+        for (int d = 0; d < n_gpus; d++)
+            for (int t = 0; t < THR_TYPES; t++)
+                if (gpus[d].has_thr[t])
+                    PM("nv_gpu_temperature_threshold_celsius{gpu=\"%d\",type=\"%s\"} %u\n",
+                       d, thr_type_names[t], gpus[d].thr[t]);
+
+        PM("# HELP nv_gpu_encoder_fps Trailing average encoder frames per second\n"
+           "# TYPE nv_gpu_encoder_fps gauge\n");
+        for (int d = 0; d < n_gpus; d++)
+            if (gpus[d].has_enc_stats)
+                PM("nv_gpu_encoder_fps{gpu=\"%d\"} %u\n", d, gpus[d].enc_fps);
+
+        PM("# HELP nv_gpu_encoder_latency_us Trailing average encoder latency\n"
+           "# TYPE nv_gpu_encoder_latency_us gauge\n");
+        for (int d = 0; d < n_gpus; d++)
+            if (gpus[d].has_enc_stats)
+                PM("nv_gpu_encoder_latency_us{gpu=\"%d\"} %u\n", d, gpus[d].enc_lat_us);
+
+        /* Encoder capacity — hardware constant, fetched once at startup */
+        PM("# HELP nv_gpu_encoder_capacity_percent Encoder capacity per codec\n"
+           "# TYPE nv_gpu_encoder_capacity_percent gauge\n");
+        for (int d = 0; d < n_gpus; d++)
+            for (int c = 0; c < ENC_CODECS; c++)
+                if (gpus[d].has_enc_cap[c])
+                    PM("nv_gpu_encoder_capacity_percent{gpu=\"%d\",codec=\"%s\"} %u\n",
+                       d, enc_codec_names[c], gpus[d].enc_cap[c]);
+
+        PM("# HELP nv_gpu_fbc_sessions Frame-buffer capture sessions\n"
+           "# TYPE nv_gpu_fbc_sessions gauge\n");
+        for (int d = 0; d < n_gpus; d++)
+            if (gpus[d].has_fbc)
+                PM("nv_gpu_fbc_sessions{gpu=\"%d\"} %u\n", d, gpus[d].fbc_sessions);
+
+        PM("# HELP nv_gpu_fbc_fps Trailing average frame-buffer capture frames per second\n"
+           "# TYPE nv_gpu_fbc_fps gauge\n");
+        for (int d = 0; d < n_gpus; d++)
+            if (gpus[d].has_fbc)
+                PM("nv_gpu_fbc_fps{gpu=\"%d\"} %u\n", d, gpus[d].fbc_fps);
+
+        PM("# HELP nv_gpu_fbc_latency_us Trailing average frame-buffer capture latency\n"
+           "# TYPE nv_gpu_fbc_latency_us gauge\n");
+        for (int d = 0; d < n_gpus; d++)
+            if (gpus[d].has_fbc)
+                PM("nv_gpu_fbc_latency_us{gpu=\"%d\"} %u\n", d, gpus[d].fbc_lat_us);
 
         PM("# HELP nv_gpu_performance_state GPU performance state (P0=max, higher is more idle)\n"
            "# TYPE nv_gpu_performance_state gauge\n");
@@ -1822,6 +1935,19 @@ int main(int argc, char *argv[]) {
                     pNvmlDeviceGetUUID(gpu_static[d].dev, gpu_static[d].uuid, sizeof(gpu_static[d].uuid));
                 if (pNvmlDeviceGetVbiosVersion)
                     pNvmlDeviceGetVbiosVersion(gpu_static[d].dev, gpu_static[d].vbios, sizeof(gpu_static[d].vbios));
+                /* Documented deprecated on Ada+ (TLIMIT field values are the
+                 * replacement — but they return 0 on GB10, see the
+                 * link_field_ids comment). Re-probe if a driver drops it. */
+                if (pNvmlDeviceGetTemperatureThreshold)
+                    for (int t = 0; t < THR_TYPES; t++)
+                        gpu_static[d].has_thr[t] =
+                            (pNvmlDeviceGetTemperatureThreshold(gpu_static[d].dev, thr_type_ids[t],
+                                                                &gpu_static[d].thr[t]) == NVML_SUCCESS);
+                if (pNvmlDeviceGetEncoderCapacity)
+                    for (int c = 0; c < ENC_CODECS; c++)
+                        gpu_static[d].has_enc_cap[c] =
+                            (pNvmlDeviceGetEncoderCapacity(gpu_static[d].dev, enc_codec_ids[c],
+                                                           &gpu_static[d].enc_cap[c]) == NVML_SUCCESS);
             }
         }
     }

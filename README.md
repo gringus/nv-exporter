@@ -88,6 +88,7 @@ curl -s localhost:9101/metrics     # Check it works
 | `nv_gpu_utilization_percent` | gauge | `gpu` | GPU compute utilization |
 | `nv_gpu_memory_utilization_percent` | gauge | `gpu` | GPU memory controller utilization (omitted on unified memory) |
 | `nv_gpu_temperature_celsius` | gauge | `gpu` | GPU temperature |
+| `nv_gpu_temperature_threshold_celsius` | gauge | `gpu`, `type` | Temperature thresholds (`shutdown`, `slowdown`, `gpu_max`) — headroom alerting; fetched once at startup |
 | `nv_gpu_power_watts` | gauge | `gpu` | GPU power draw (1 s averaged) |
 | `nv_gpu_power_instant_watts` | gauge | `gpu` | GPU power draw, instantaneous |
 | `nv_gpu_c2c_link_count` | gauge | `gpu` | NVLink-C2C links between CPU and GPU (Grace/GB10 platforms only — DGX Spark, GH200) |
@@ -101,7 +102,13 @@ curl -s localhost:9101/metrics     # Check it works
 | `nv_gpu_memory_used_bytes` | gauge | `gpu` | GPU memory used (omitted on unified-memory GB10) |
 | `nv_gpu_fan_speed_percent` | gauge | `gpu` | Fan speed |
 | `nv_gpu_encoder_utilization_percent` | gauge | `gpu` | Hardware encoder utilization |
+| `nv_gpu_encoder_fps` | gauge | `gpu` | Trailing average encoder frames per second (0 when no NVENC session) |
+| `nv_gpu_encoder_latency_us` | gauge | `gpu` | Trailing average encoder latency |
+| `nv_gpu_encoder_capacity_percent` | gauge | `gpu`, `codec` | Encoder capacity per codec (`h264`, `hevc`, `av1`) |
 | `nv_gpu_decoder_utilization_percent` | gauge | `gpu` | Hardware decoder utilization |
+| `nv_gpu_fbc_sessions` | gauge | `gpu` | Frame-buffer capture sessions |
+| `nv_gpu_fbc_fps` | gauge | `gpu` | Trailing average frame-buffer capture frames per second |
+| `nv_gpu_fbc_latency_us` | gauge | `gpu` | Trailing average frame-buffer capture latency |
 | `nv_gpu_performance_state` | gauge | `gpu` | P-state (0 = P0 / max clocks) |
 | `nv_gpu_clocks_event_reasons` | gauge | `gpu` | Live throttle-reason bitmask (NVML/DCGM format) |
 | `nv_gpu_throttle_duration_seconds_total` | counter | `gpu`, `reason` | Cumulative time clocks were held down per cause (`sw_power_cap`, `sw_thermal_slowdown`, `sync_boost`, `board_limit`, `low_utilization`, `reliability`, `hw_thermal_slowdown`, `hw_power_brake`, `total_app_clocks`, `total_base_clocks`) — `rate()` = throttle duty cycle |
